@@ -2,14 +2,14 @@ name: OCI Stack Capacity Hunt
 
 on:
   schedule:
-    - cron: "*/10 * * * *"
+    - cron: "*/5 * * * *"
   workflow_dispatch: {}
 
 env:
   OCI_REGION: ap-hyderabad-1
   STACK_OCID: ocid1.ormstack.oc1.ap-hyderabad-1.amaaaaaahisi5yaa3e4nxpeqjx4fwgvpftu36netvya4it7dkjoqv45k6ghq
-  SUPPRESS_LABEL_WARNING: True
-  
+  SUPPRESS_LABEL_WARNING: "True"
+
 jobs:
   hunt:
     runs-on: ubuntu-latest
