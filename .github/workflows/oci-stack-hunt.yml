@@ -5,48 +5,71 @@ on:
     - cron: "*/10 * * * *"
   workflow_dispatch: {}
 
+env:
+  OCI_REGION: ap-hyderabad-1
+  STACK_OCID: ocid1.ormstack.oc1.ap-hyderabad-1.amaaaaaahisi5yaa3e4nxpeqjx4fwgvpftu36netvya4it7dkjoqv45k6ghq
+
 jobs:
   hunt:
     runs-on: ubuntu-latest
     steps:
-      - name: Check if stack already has an active resource
-        id: check_state
+      - name: Install OCI CLI
+        run: pip install -q oci-cli
+
+      - name: Configure OCI CLI
         env:
-          OCI_CLI_USER: ${{ secrets.OCI_USER_OCID }}
-          OCI_CLI_TENANCY: ${{ secrets.OCI_TENANCY_OCID }}
-          OCI_CLI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
-          OCI_CLI_KEY_CONTENT: ${{ secrets.OCI_PRIVATE_KEY_PEM }}
-          OCI_CLI_REGION: ap-hyderabad-1
-          STACK_OCID: ocid1.ormstack.oc1.ap-hyderabad-1.amaaaaaahisi5yaa3e4nxpeqjx4fwgvpftu36netvya4it7dkjoqv45k6ghq
+          OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
+          OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
+          OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+          OCI_PRIVATE_KEY_PEM: ${{ secrets.OCI_PRIVATE_KEY_PEM }}
         run: |
           set -euo pipefail
-          pip install -q oci-cli
 
-          STATE_URL=$(oci resource-manager stack get-tf-state-urls \
+          FP=$(printf '%s' "$OCI_FINGERPRINT" | tr -d '[:space:]"')
+          if ! printf '%s' "$FP" | grep -Eq '^([0-9a-fA-F]{2}:){15}[0-9a-fA-F]{2}$'; then
+            echo "ERROR: OCI_FINGERPRINT is malformed (expected 16 colon-separated hex pairs)."
+            exit 1
+          fi
+
+          mkdir -p ~/.oci && chmod 700 ~/.oci
+          printf '%s\n' "$OCI_PRIVATE_KEY_PEM" | tr -d '\r' > ~/.oci/oci_api_key.pem
+          chmod 600 ~/.oci/oci_api_key.pem
+
+          cat > ~/.oci/config <<EOF
+          [DEFAULT]
+          user=$OCI_USER_OCID
+          fingerprint=$FP
+          tenancy=$OCI_TENANCY_OCID
+          region=$OCI_REGION
+          key_file=$HOME/.oci/oci_api_key.pem
+          EOF
+          chmod 600 ~/.oci/config
+          echo "Configured ~/.oci/config successfully."
+
+      - name: Check if stack already has an active resource
+        id: check_state
+        run: |
+          set -euo pipefail
+
+          if oci resource-manager stack get-stack-tf-state \
+            --region "$OCI_REGION" \
             --stack-id "$STACK_OCID" \
-            --query "data.\"state-url\"" --raw-output 2>/dev/null || true)
-
-          if [ -n "$STATE_URL" ] && curl -fsSL "$STATE_URL" | grep -q '"type": "oci_core_instance"'; then
+            --file /tmp/terraform.tfstate 2>/dev/null \
+            && grep -q '"type": "oci_core_instance"' /tmp/terraform.tfstate; then
             echo "already_provisioned=true" >> "$GITHUB_OUTPUT"
             echo "Instance already present in stack state; skipping apply."
             exit 0
           fi
+
           echo "already_provisioned=false" >> "$GITHUB_OUTPUT"
 
       - name: Trigger Resource Manager Apply job
         if: steps.check_state.outputs.already_provisioned == 'false'
-        env:
-          OCI_CLI_USER: ${{ secrets.OCI_USER_OCID }}
-          OCI_CLI_TENANCY: ${{ secrets.OCI_TENANCY_OCID }}
-          OCI_CLI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
-          OCI_CLI_KEY_CONTENT: ${{ secrets.OCI_PRIVATE_KEY_PEM }}
-          OCI_CLI_REGION: ap-hyderabad-1
-          STACK_OCID: ocid1.ormstack.oc1.ap-hyderabad-1.amaaaaaahisi5yaa3e4nxpeqjx4fwgvpftu36netvya4it7dkjoqv45k6ghq
         run: |
           set -euo pipefail
-          pip install -q oci-cli
 
           JOB_ID=$(oci resource-manager job create-apply-job \
+            --region "$OCI_REGION" \
             --stack-id "$STACK_OCID" \
             --execution-plan-strategy AUTO_APPROVED \
             --query "data.id" --raw-output)
@@ -54,6 +77,7 @@ jobs:
 
           for i in $(seq 1 24); do
             STATUS=$(oci resource-manager job get \
+              --region "$OCI_REGION" \
               --job-id "$JOB_ID" \
               --query "data.\"lifecycle-state\"" --raw-output)
             echo "[$i] Job state: $STATUS"
@@ -67,5 +91,6 @@ jobs:
             fi
             sleep 15
           done
+
           echo "Timed out waiting for job $JOB_ID"
           exit 1
