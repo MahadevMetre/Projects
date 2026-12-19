@@ -1,0 +1,71 @@
+name: OCI Stack Capacity Hunt
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch: {}
+
+jobs:
+  hunt:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check if stack already has an active resource
+        id: check_state
+        env:
+          OCI_CLI_USER: ${{ secrets.OCI_USER_OCID }}
+          OCI_CLI_TENANCY: ${{ secrets.OCI_TENANCY_OCID }}
+          OCI_CLI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+          OCI_CLI_KEY_CONTENT: ${{ secrets.OCI_PRIVATE_KEY_PEM }}
+          OCI_CLI_REGION: ap-hyderabad-1
+          STACK_OCID: ocid1.ormstack.oc1.ap-hyderabad-1.amaaaaaahisi5yaa3e4nxpeqjx4fwgvpftu36netvya4it7dkjoqv45k6ghq
+        run: |
+          set -euo pipefail
+          pip install -q oci-cli
+
+          STATE_URL=$(oci resource-manager stack get-tf-state-urls \
+            --stack-id "$STACK_OCID" \
+            --query "data.\"state-url\"" --raw-output 2>/dev/null || true)
+
+          if [ -n "$STATE_URL" ] && curl -fsSL "$STATE_URL" | grep -q '"type": "oci_core_instance"'; then
+            echo "already_provisioned=true" >> "$GITHUB_OUTPUT"
+            echo "Instance already present in stack state; skipping apply."
+            exit 0
+          fi
+          echo "already_provisioned=false" >> "$GITHUB_OUTPUT"
+
+      - name: Trigger Resource Manager Apply job
+        if: steps.check_state.outputs.already_provisioned == 'false'
+        env:
+          OCI_CLI_USER: ${{ secrets.OCI_USER_OCID }}
+          OCI_CLI_TENANCY: ${{ secrets.OCI_TENANCY_OCID }}
+          OCI_CLI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+          OCI_CLI_KEY_CONTENT: ${{ secrets.OCI_PRIVATE_KEY_PEM }}
+          OCI_CLI_REGION: ap-hyderabad-1
+          STACK_OCID: ocid1.ormstack.oc1.ap-hyderabad-1.amaaaaaahisi5yaa3e4nxpeqjx4fwgvpftu36netvya4it7dkjoqv45k6ghq
+        run: |
+          set -euo pipefail
+          pip install -q oci-cli
+
+          JOB_ID=$(oci resource-manager job create-apply-job \
+            --stack-id "$STACK_OCID" \
+            --execution-plan-strategy AUTO_APPROVED \
+            --query "data.id" --raw-output)
+          echo "Started job: $JOB_ID"
+
+          for i in $(seq 1 24); do
+            STATUS=$(oci resource-manager job get \
+              --job-id "$JOB_ID" \
+              --query "data.\"lifecycle-state\"" --raw-output)
+            echo "[$i] Job state: $STATUS"
+            if [ "$STATUS" = "SUCCEEDED" ]; then
+              echo "SUCCESS: Stack applied! Stop worrying about cron runs."
+              exit 0
+            fi
+            if [ "$STATUS" = "FAILED" ] || [ "$STATUS" = "CANCELED" ]; then
+              echo "Apply failed (likely Out of host capacity). Will retry on next schedule."
+              exit 1
+            fi
+            sleep 15
+          done
+          echo "Timed out waiting for job $JOB_ID"
+          exit 1
